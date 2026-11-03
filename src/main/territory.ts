@@ -186,8 +186,11 @@ function regionSuggestItems(matches: any[], addresses: AddressHit[], onRegion: (
   for (const hit of addresses) {
     if (hit.adminLevel <= 4) {
       const id = regionIdByName(hit.name);
-      const region = id !== null && !picked.has(id) ? regionIndex.find((item) => item.id === id) : null;
-      if (region) { picked.add(region.id); pushButton(region.name, () => onRegion(region)); continue; }
+      if (id !== null) {
+        if (picked.has(id)) continue; // уже показан локальным индексом — не дублируем
+        const region = regionIndex.find((item) => item.id === id);
+        if (region) { picked.add(region.id); pushButton(region.name, () => onRegion(region)); continue; }
+      }
       pushButton(hit.name, () => onHit(hit)); // не опознали как регион словаря — обычный полёт
       continue;
     }
