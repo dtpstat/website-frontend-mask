@@ -4,7 +4,7 @@ import { $, state, api, apiFetch, actions, regionIndex, regionName, setStatus } 
 import { t } from "./i18n.js";
 import { period } from "./dates.js";
 import { participantConfig, renderAdvancedControls, selectedParticipants, participantEmTypes, participantProdTypeIds } from "./participants.js";
-import { selectRegion, updateTerritoryCard, syncRegionFields, searchAddresses, suggestAddresses, addressSuggestButtons, goToAddress, cancelAddressSuggest } from "./territory.js";
+import { selectRegion, updateTerritoryCard, syncRegionFields, searchAddresses, suggestAddresses, regionSuggestItems, goToAddress, cancelAddressSuggest } from "./territory.js";
 
 // Секции проф-фильтра, которые уходят параметрами на сервер в /dtp/points.
 // Серверные секции проф-фильтра уходят параметрами `${name}_IDS` в /dtp/points.
@@ -304,14 +304,9 @@ function drawAdvancedRegionSuggest() {
     // пока летел геокодер, поле могло заблокироваться или закрыться — не перерисовываем чужой ответ
     if (state.territory || (suggest.hidden && document.activeElement !== input)) return;
     suggest.hidden = false;
-    suggest.replaceChildren(...matches.map((region) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = region.name;
-      button.addEventListener("mousedown", (event) => { event.preventDefault(); selectRegion(region); syncAdvancedRegion(); suggest.hidden = true; });
-      return button;
-    }), ...addressSuggestButtons(addresses, (hit) => { input.value = hit.name; goToAddress(hit); syncAdvancedRegion(); suggest.hidden = true; }));
-    if (!matches.length && !addresses.length) suggest.append(Object.assign(document.createElement("p"), { className:"region-suggest-empty", textContent:t("noMatches") }));
+    const children = regionSuggestItems(matches, addresses, (region) => { selectRegion(region); syncAdvancedRegion(); suggest.hidden = true; }, (hit) => { input.value = hit.name; goToAddress(hit); syncAdvancedRegion(); suggest.hidden = true; });
+    suggest.replaceChildren(...children);
+    if (!children.length) suggest.append(Object.assign(document.createElement("p"), { className:"region-suggest-empty", textContent:t("noMatches") }));
   };
   render([]); // регионы — сразу из локального индекса
   suggestAddresses(query, input, render); // города и районы — довозит бэкенд вторым кадром

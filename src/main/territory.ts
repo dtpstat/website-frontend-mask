@@ -132,17 +132,18 @@ function applyRegionLock() {
 }
 // Адресный поиск: поле обещает «регион, город или район» — регионы даёт локальный индекс,
 // остальную географию (города, районы, поселения) — наш бэкенд (/api/geom/search, ILIKE
-// по OSM-полигонам DTP.OSM_ADMIN_PLACES; улиц и домов в базе нет). Выбор летит активной
-// картой к bbox найденного объекта: регион под центром, место карточки и данные
-// подтягивают штатные слушатели хода карты (boundschange/moveend → scheduleMapLoad),
+// по OSM-полигонам DTP.OSM_ADMIN_PLACES; улиц и домов в базе нет). Бэкенд считает и регион
+// принадлежности (subject, содержащий единицу) — по нему фронт группирует находки. Выбор
+// летит активной картой к bbox найденного объекта: регион под центром, место карточки и
+// данные подтягивают штатные слушатели хода карты (boundschange/moveend → scheduleMapLoad),
 // замок не ставится — территорией остаётся субъект под точкой
-type AddressHit = { name: string; bounds: { west: number; south: number; east: number; north: number } };
+type AddressHit = { name: string; region: string | null; adminLevel: number; bounds: { west: number; south: number; east: number; north: number } };
 async function searchAddresses(query: string, signal?: AbortSignal): Promise<AddressHit[]> {
   try {
     const response = await fetch(`${api}/geom/search?name=${encodeURIComponent(query)}&limit=6`, { signal });
     if (!response.ok) return [];
     const data = await response.json();
-    return ((data?.items || []) as any[]).map((item) => ({ name: String(item.name || ""), bounds: item.bounds })).filter((hit) => hit.name && hit.bounds && Number.isFinite(hit.bounds.west) && Number.isFinite(hit.bounds.south) && Number.isFinite(hit.bounds.east) && Number.isFinite(hit.bounds.north));
+    return ((data?.items || []) as any[]).map((item) => ({ name: String(item.name || ""), region: item.region ? String(item.region) : null, adminLevel: Number(item.admin_level ?? 11), bounds: item.bounds })).filter((hit) => hit.name && hit.bounds && Number.isFinite(hit.bounds.west) && Number.isFinite(hit.bounds.south) && Number.isFinite(hit.bounds.east) && Number.isFinite(hit.bounds.north));
   } catch { return []; }
 }
 // Отложенный довоз находок бэкенда: базовые подсказки (регионы) рисуются сразу,
@@ -161,19 +162,44 @@ function suggestAddresses(query: string, input: HTMLInputElement, done: (hits: A
     done(hits);
   }, 350);
 }
-// Кнопки находок бэкенда под списком регионов, с заголовком-разделителем
-function addressSuggestButtons(hits: AddressHit[], onPick: (hit: AddressHit) => void) {
-  if (!hits.length) return [];
-  const caption = document.createElement("p");
-  caption.className = "region-suggest-caption";
-  caption.textContent = t("areas");
-  return [caption, ...hits.map((hit) => {
+// Дети выпадашки адресного поиска (общие для стандартной панели и про-панели).
+// Секция регионов: совпадения локального индекса + находки бэкенда уровня субъекта
+// (≤ 4): опознанные в словаре /dict/regions даём закрепить как регион, неопознанные
+// остаются обычным полётом по bbox. Ниже — прочие единицы (районы, поселения),
+// сегрегированные по региону принадлежности: заголовок группы — имя региона из бэкенда,
+// находки без региона — под общим заголовком «Территории». Дубликаты словаря выкидываем:
+// «Новосибирская область» из бэкенда уже показана локальным индексом
+function regionSuggestItems(matches: any[], addresses: AddressHit[], onRegion: (region: any) => void, onHit: (hit: AddressHit) => void): Node[] {
+  const picked = new Set(matches.map((region) => region.id));
+  const children: Node[] = [];
+  const pushButton = (text: string, pick: () => void) => {
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = hit.name;
-    button.addEventListener("mousedown", (event) => { event.preventDefault(); onPick(hit); });
-    return button;
-  })];
+    button.textContent = text;
+    button.addEventListener("mousedown", (event) => { event.preventDefault(); pick(); });
+    children.push(button);
+  };
+  const groups = new Map<string, AddressHit[]>();
+  for (const hit of addresses) {
+    if (hit.adminLevel <= 4) {
+      const id = regionIdByName(hit.name);
+      const region = id !== null && !picked.has(id) ? regionIndex.find((item) => item.id === id) : null;
+      if (region) { picked.add(region.id); pushButton(region.name, () => onRegion(region)); continue; }
+      pushButton(hit.name, () => onHit(hit)); // не опознали как регион словаря — обычный полёт
+      continue;
+    }
+    const key = hit.region ?? "";
+    const list = groups.get(key);
+    if (list) list.push(hit); else groups.set(key, [hit]);
+  }
+  for (const [region, hits] of groups) {
+    const caption = document.createElement("p");
+    caption.className = region ? "region-suggest-group" : "region-suggest-caption";
+    caption.textContent = region || t("areas");
+    children.push(caption);
+    for (const hit of hits) pushButton(hit.name, () => onHit(hit));
+  }
+  return children;
 }
 function goToAddress(hit: AddressHit) {
   const { west, south, east, north } = hit.bounds;
@@ -230,14 +256,9 @@ function drawRegionSuggest() {
     // пока летел геокодер, поле могло заблокироваться или закрыться — не перерисовываем чужой ответ
     if (state.territory || (suggest.hidden && document.activeElement !== input)) return;
     suggest.hidden = false;
-    suggest.replaceChildren(...matches.map((region) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = region.name;
-      button.addEventListener("mousedown", (event) => { event.preventDefault(); selectRegion(region); });
-      return button;
-    }), ...addressSuggestButtons(addresses, (hit) => { input.value = hit.name; goToAddress(hit); suggest.hidden = true; }));
-    if (!matches.length && !addresses.length) { const empty = document.createElement("p"); empty.className = "region-suggest-empty"; empty.textContent = t("noMatches"); suggest.append(empty); }
+    const children = regionSuggestItems(matches, addresses, selectRegion, (hit) => { input.value = hit.name; goToAddress(hit); suggest.hidden = true; });
+    suggest.replaceChildren(...children);
+    if (!children.length) { const empty = document.createElement("p"); empty.className = "region-suggest-empty"; empty.textContent = t("noMatches"); suggest.append(empty); }
   };
   render([]); // регионы — сразу из локального индекса
   suggestAddresses(query, input, render); // адреса — довозит геокодер вторым кадром
@@ -276,4 +297,4 @@ function makePlace(name: string, geometry: any, region: number | null = null) {
   return { name, rings, boxes, region };
 }
 
-export { regionAtCenter, applyPlace, makePlace, regionIdByName, resolveRegionAt, updateTerritoryCard, applyTerritoryMask, selectRegion, drawRegionSuggest, syncRegionFields, searchAddresses, suggestAddresses, addressSuggestButtons, goToAddress, commitRegionSearch, cancelAddressSuggest };
+export { regionAtCenter, applyPlace, makePlace, regionIdByName, resolveRegionAt, updateTerritoryCard, applyTerritoryMask, selectRegion, drawRegionSuggest, syncRegionFields, searchAddresses, suggestAddresses, regionSuggestItems, goToAddress, commitRegionSearch, cancelAddressSuggest };
