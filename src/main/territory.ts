@@ -179,6 +179,9 @@ function regionSuggestItems(matches: any[], addresses: AddressHit[], onRegion: (
     button.addEventListener("mousedown", (event) => { event.preventDefault(); pick(); });
     children.push(button);
   };
+  // Секция регионов — первой: локальный индекс словаря рисуется мгновенно, до довоза
+  // находок бэкенда; находки бэкенда уровня субъекта дополняют её ниже
+  for (const region of matches) pushButton(region.name, () => onRegion(region));
   const groups = new Map<string, AddressHit[]>();
   for (const hit of addresses) {
     if (hit.adminLevel <= 4) {
