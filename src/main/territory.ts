@@ -1,6 +1,6 @@
 // Территория: границы регионов, regionAtCenter, закрепление региона, поиск
 
-import { $, state, api, regionIndex, regionName, actions, setStatus } from "./context.js";
+import { $, state, api, apiFetch, regionIndex, regionName, actions, setStatus } from "./context.js";
 import { t } from "./i18n.js";
 import { refreshCascade } from "./filters.js";
 import { cancelRegionLookup, scheduleRegionLookup, resetPlaceMask, lookupSubject } from "./geom.js";
@@ -140,7 +140,7 @@ function applyRegionLock() {
 type AddressHit = { name: string; region: string | null; adminLevel: number; bounds: { west: number; south: number; east: number; north: number } };
 async function searchAddresses(query: string, signal?: AbortSignal): Promise<AddressHit[]> {
   try {
-    const response = await fetch(`${api}/geom/search?name=${encodeURIComponent(query)}&limit=6`, { signal });
+    const response = await apiFetch(`${api}/geom/search?name=${encodeURIComponent(query)}&limit=6`, { signal });
     if (!response.ok) return [];
     const data = await response.json();
     return ((data?.items || []) as any[]).map((item) => ({ name: String(item.name || ""), region: item.region ? String(item.region) : null, adminLevel: Number(item.admin_level ?? 11), bounds: item.bounds })).filter((hit) => hit.name && hit.bounds && Number.isFinite(hit.bounds.west) && Number.isFinite(hit.bounds.south) && Number.isFinite(hit.bounds.east) && Number.isFinite(hit.bounds.north));
@@ -149,18 +149,26 @@ async function searchAddresses(query: string, signal?: AbortSignal): Promise<Add
 // Отложенный довоз находок бэкенда: базовые подсказки (регионы) рисуются сразу,
 // города и районы — вторым кадром. Отмена по перепечатке, снятию фокуса и замку
 // территории проверяется и здесь, и на стороне перерисовки; у обоих полей
-// (стандартное и про-панели) запрос общий
+// (стандартное и про-панели) запрос общий. waiting дёргается, когда запрос после
+// дебаунса реально поехал, — выпадашка на это время показывает «Ищем…»
 let geocodeTimer: ReturnType<typeof setTimeout> | undefined;
 function cancelAddressSuggest() { clearTimeout(geocodeTimer); geocodeAbort?.abort(); geocodeAbort = null; }
-function suggestAddresses(query: string, input: HTMLInputElement, done: (hits: AddressHit[]) => void) {
+function suggestAddresses(query: string, input: HTMLInputElement, done: (hits: AddressHit[]) => void, waiting?: () => void) {
   cancelAddressSuggest();
   if (state.territory || query.length < 3) return;
   geocodeTimer = setTimeout(async () => {
     const controller = geocodeAbort = new AbortController();
+    waiting?.();
     const hits = await searchAddresses(query, controller.signal);
     if (controller.signal.aborted || state.territory || document.activeElement !== input || input.value.trim() !== query) return;
     done(hits);
   }, 350);
+}
+// Строка «Ищем…» с крутящимся диском (диск рисует CSS в .region-suggest-loading::before):
+// пока бэкенд отвечает (через туннель стейджа бывали секунды), пользователь видит, что
+// поиск жив, а не молча опустел
+function suggestLoadingRow(): Node {
+  return Object.assign(document.createElement("p"), { className: "region-suggest-loading", textContent: t("searching") });
 }
 // Дети выпадашки адресного поиска (общие для стандартной панели и про-панели).
 // Секция регионов: совпадения локального индекса + находки бэкенда уровня субъекта
@@ -222,10 +230,15 @@ async function commitRegionSearch() {
   if (!query) return;
   const first = regionIndex.find((region) => region.lower.includes(query.toLowerCase()));
   if (first) { await selectRegion(first); suggest.hidden = true; return; }
+  // Регионов в словаре нет — бэкенд ищет дольше: крутим «Ищем…» в выпадашке, пока отвечает
+  cancelAddressSuggest();
+  suggest.hidden = false;
+  suggest.replaceChildren(suggestLoadingRow());
   const [hit] = await searchAddresses(query);
+  if (state.territory) return; // пока ждали, территорию могли закрепить — выпадашку не трогаем
+  suggest.hidden = true;
   if (hit) { input.value = hit.name; goToAddress(hit); }
   else setStatus(t("noMatches"));
-  suggest.hidden = true;
 }
 async function selectRegion(region) {
   const data = await regionShapes;
@@ -258,16 +271,17 @@ function drawRegionSuggest() {
   if (!query) { cancelAddressSuggest(); suggest.hidden = true; suggest.replaceChildren(); return; }
   const q = query.toLowerCase();
   const matches = regionIndex.filter((region) => region.lower.includes(q)).slice(0, 8);
-  const render = (addresses: AddressHit[]) => {
+  const render = (addresses: AddressHit[], loading?: boolean) => {
     // пока летел геокодер, поле могло заблокироваться или закрыться — не перерисовываем чужой ответ
     if (state.territory || (suggest.hidden && document.activeElement !== input)) return;
     suggest.hidden = false;
     const children = regionSuggestItems(matches, addresses, selectRegion, (hit) => { input.value = hit.name; goToAddress(hit); suggest.hidden = true; });
+    if (loading) children.push(suggestLoadingRow());
     suggest.replaceChildren(...children);
     if (!children.length) { const empty = document.createElement("p"); empty.className = "region-suggest-empty"; empty.textContent = t("noMatches"); suggest.append(empty); }
   };
   render([]); // регионы — сразу из локального индекса
-  suggestAddresses(query, input, render); // адреса — довозит геокодер вторым кадром
+  suggestAddresses(query, input, render, () => render([], true)); // адреса — довозит геокодер вторым кадром, пока едет — «Ищем…»
 }
 
 // Место из карточки: geom кладёт в state.place самый конкретный адрес подписи (округ/
@@ -303,4 +317,4 @@ function makePlace(name: string, geometry: any, region: number | null = null) {
   return { name, rings, boxes, region };
 }
 
-export { regionAtCenter, applyPlace, makePlace, regionIdByName, resolveRegionAt, updateTerritoryCard, applyTerritoryMask, selectRegion, drawRegionSuggest, syncRegionFields, searchAddresses, suggestAddresses, regionSuggestItems, goToAddress, commitRegionSearch, cancelAddressSuggest };
+export { regionAtCenter, applyPlace, makePlace, regionIdByName, resolveRegionAt, updateTerritoryCard, applyTerritoryMask, selectRegion, drawRegionSuggest, syncRegionFields, searchAddresses, suggestAddresses, regionSuggestItems, suggestLoadingRow, goToAddress, commitRegionSearch, cancelAddressSuggest };

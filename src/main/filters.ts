@@ -4,7 +4,7 @@ import { $, state, api, apiFetch, actions, regionIndex, regionName, setStatus } 
 import { t } from "./i18n.js";
 import { period } from "./dates.js";
 import { participantConfig, renderAdvancedControls, selectedParticipants, participantEmTypes, participantProdTypeIds } from "./participants.js";
-import { selectRegion, updateTerritoryCard, syncRegionFields, searchAddresses, suggestAddresses, regionSuggestItems, goToAddress, cancelAddressSuggest } from "./territory.js";
+import { selectRegion, updateTerritoryCard, syncRegionFields, searchAddresses, suggestAddresses, regionSuggestItems, suggestLoadingRow, goToAddress, cancelAddressSuggest } from "./territory.js";
 
 // Секции проф-фильтра, которые уходят параметрами на сервер в /dtp/points.
 // Серверные секции проф-фильтра уходят параметрами `${name}_IDS` в /dtp/points.
@@ -300,16 +300,17 @@ function drawAdvancedRegionSuggest() {
   if (!query) { cancelAddressSuggest(); suggest.hidden = true; suggest.replaceChildren(); return; }
   const q = query.toLowerCase();
   const matches = regionIndex.filter((region) => region.lower.includes(q)).slice(0, 8);
-  const render = (addresses) => {
+  const render = (addresses, loading?: boolean) => {
     // пока летел геокодер, поле могло заблокироваться или закрыться — не перерисовываем чужой ответ
     if (state.territory || (suggest.hidden && document.activeElement !== input)) return;
     suggest.hidden = false;
     const children = regionSuggestItems(matches, addresses, (region) => { selectRegion(region); syncAdvancedRegion(); suggest.hidden = true; }, (hit) => { input.value = hit.name; goToAddress(hit); syncAdvancedRegion(); suggest.hidden = true; });
+    if (loading) children.push(suggestLoadingRow());
     suggest.replaceChildren(...children);
     if (!children.length) suggest.append(Object.assign(document.createElement("p"), { className:"region-suggest-empty", textContent:t("noMatches") }));
   };
   render([]); // регионы — сразу из локального индекса
-  suggestAddresses(query, input, render); // города и районы — довозит бэкенд вторым кадром
+  suggestAddresses(query, input, render, () => render([], true)); // города и районы — довозит бэкенд вторым кадром, пока едет — «Ищем…»
 }
 async function advancedRegionCommit() {
   const input = $("#advanced-region") as HTMLInputElement, suggest = $("#region-suggest-adv");
@@ -318,11 +319,16 @@ async function advancedRegionCommit() {
   if (!query) { state.territory = null; updateTerritoryCard(); suggest.hidden = true; refreshCascade(); actions.loadMapData(); return; }
   const first = regionIndex.find((region) => region.lower.includes(query.toLowerCase()));
   if (first) { await selectRegion(first); syncAdvancedRegion(); suggest.hidden = true; return; }
-  // Регионов с таким текстом нет — ищем адрес: карте летим к нему, территория сама
+  // Регионов с таким текстом нет — ищем адрес: карте летим к нему, территория сама.
+  // Бэкенд отвечает дольше словаря — пока ждём, крутим «Ищем…» в выпадашке
+  cancelAddressSuggest();
+  suggest.hidden = false;
+  suggest.replaceChildren(suggestLoadingRow());
   const [hit] = await searchAddresses(query);
+  if (state.territory) return; // пока ждали, территорию могли закрепить — выпадашку не трогаем
+  suggest.hidden = true;
   if (hit) { input.value = hit.name; goToAddress(hit); syncAdvancedRegion(); }
   else setStatus(t("noMatches"));
-  suggest.hidden = true;
 }
 function closeAdvanced() { document.body.classList.remove("advanced-open"); setAdvancedCollapsed(false); $("#advanced-filter").hidden = true; $("#filters").hidden = false; }
 function setAdvancedCollapsed(collapsed) { document.body.classList.toggle("advanced-collapsed", collapsed); const button = $("#close-advanced"); button.textContent = collapsed ? activeFiltersLabel() : "‹"; button.setAttribute("aria-expanded", String(!collapsed)); }
