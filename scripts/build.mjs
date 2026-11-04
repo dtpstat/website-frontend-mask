@@ -12,11 +12,13 @@ const pages = join(root, "pages");
 const config = join(dist, "maps-config.js");
 
 // Конфиг из .env: подключается в html до app.js, задаёт
-// window.YANDEX_MAPS_KEY / window.MAPBOX_ACCESS_TOKEN / window.API_ORIGIN
+// window.YANDEX_MAPS_KEY / window.MAPBOX_ACCESS_TOKEN / window.API_ORIGIN /
+// window.HERE_AUTOSUGGEST_KEY
 const mapsConfig = () =>
   "window.YANDEX_MAPS_KEY=" + JSON.stringify(process.env.YANDEX_MAPS_KEY || "") + ";" +
   "window.MAPBOX_ACCESS_TOKEN=" + JSON.stringify(process.env.MAPBOX_ACCESS_TOKEN || "") + ";" +
-  "window.API_ORIGIN=" + JSON.stringify(process.env.API_ORIGIN || "") + ";";
+  "window.API_ORIGIN=" + JSON.stringify(process.env.API_ORIGIN || "") + ";" +
+  "window.HERE_AUTOSUGGEST_KEY=" + JSON.stringify(process.env.HERE_AUTOSUGGEST_KEY || "") + ";";
 
 // npm run config — пересоздать только конфиг из .env, статику не трогать
 if (process.argv.includes("--config-only")) {

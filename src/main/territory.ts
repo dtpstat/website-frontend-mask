@@ -4,7 +4,7 @@ import { $, state, api, apiFetch, regionIndex, regionName, actions, setStatus } 
 import { t } from "./i18n.js";
 import { refreshCascade } from "./filters.js";
 import { cancelRegionLookup, scheduleRegionLookup, resetPlaceMask, lookupSubject } from "./geom.js";
-import { map, yandex, mapbox, flushPlaceMaskHold } from "./maps.js";
+import { map, yandex, mapbox, currentView, flushPlaceMaskHold } from "./maps.js";
 
 const regionShapes = fetch("assets/regions.geojson").then((response) => response.ok ? response.json() : Promise.reject(new Error("Region boundaries unavailable")));
 function inRing(point, ring) { let inside = false; for (let index = 0, previous = ring.length - 1; index < ring.length; previous = index++) { const [x, y] = ring[index], [px, py] = ring[previous]; if ((y > point[1]) !== (py > point[1]) && point[0] < (px - x) * (point[1] - y) / (py - y) + x) inside = !inside; } return inside; }
@@ -137,13 +137,43 @@ function applyRegionLock() {
 // летит активной картой к bbox найденного объекта: регион под центром, место карточки и
 // данные подтягивают штатные слушатели хода карты (boundschange/moveend → scheduleMapLoad),
 // замок не ставится — территорией остаётся субъект под точкой
-type AddressHit = { name: string; region: string | null; adminLevel: number; bounds: { west: number; south: number; east: number; north: number } };
+type AddressHit = { name: string; region: string | null; adminLevel: number; kind?: "admin" | "address"; bounds: { west: number; south: number; east: number; north: number } };
 async function searchAddresses(query: string, signal?: AbortSignal): Promise<AddressHit[]> {
   try {
     const response = await apiFetch(`${api}/geom/search?name=${encodeURIComponent(query)}&limit=6`, { signal });
     if (!response.ok) return [];
     const data = await response.json();
     return ((data?.items || []) as any[]).map((item) => ({ name: String(item.name || ""), region: item.region ? String(item.region) : null, adminLevel: Number(item.admin_level ?? 11), bounds: item.bounds })).filter((hit) => hit.name && hit.bounds && Number.isFinite(hit.bounds.west) && Number.isFinite(hit.bounds.south) && Number.isFinite(hit.bounds.east) && Number.isFinite(hit.bounds.north));
+  } catch { return []; }
+}
+// Улицы и дома — HERE Autosuggest (в OSM-таблице бэкенда только админ-полигоны, улиц нет;
+// это тот же сервис, что искал старый dtp-stat). Ключ клиентский (как ключи карт — .env →
+// maps-config.js). Bias к центру карты: без него «Советская 5» уезжает в чужой город.
+// Результат — point/mapView; у place-подсказок (метро и т.п.) mapView нет — синтезируем
+// bbox из точки. Оставляем только российские находки (фильтр старого поиска)
+const hereKey = (window as any).HERE_AUTOSUGGEST_KEY || "";
+async function searchPlaces(query: string, signal?: AbortSignal): Promise<AddressHit[]> {
+  if (!hereKey) return [];
+  try {
+    const { center } = currentView();
+    const response = await fetch(`https://autosuggest.search.hereapi.com/v1/autosuggest?at=${center.latitude},${center.longitude}&lang=ru&limit=5&q=${encodeURIComponent(query)}&apiKey=${hereKey}`, { signal });
+    if (!response.ok) return [];
+    const items = ((await response.json())?.items || []) as any[];
+    return items.map((item) => {
+      if (!item.title || !item.address?.label?.includes("Россия")) return null;
+      const mv = item.mapView, pos = item.position;
+      const bounds = mv && [mv.west, mv.south, mv.east, mv.north].every(Number.isFinite) ? mv : pos && Number.isFinite(pos.lat) && Number.isFinite(pos.lng) ? { west: pos.lng - 0.002, south: pos.lat - 0.001, east: pos.lng + 0.002, north: pos.lat + 0.001 } : null;
+      if (!bounds) return null;
+      // Из лейблов выкидываем «Россия» и индекс. HERE кладёт в title то короткое имя
+      // («Тверская улица 10»), то сразу полный лейбл — во втором случае чистим сам титул.
+      // Контекст после титула («Советская улица 5 · Красногорск») различает одинаковые
+      // дома в разных городах
+      const clean = (parts: string[]) => parts.map((part: string) => part.trim()).filter((part: string) => part && part !== "Россия" && !/^\d{6}$/.test(part)).join(", ");
+      const title = String(item.title);
+      const rest = clean(String(item.address.label).slice(title.length).split(", "));
+      const name = rest ? `${title} · ${rest}` : clean(title.split(",")) || title;
+      return { name, region: null, adminLevel: 11, kind: "address", bounds } as AddressHit;
+    }).filter(Boolean);
   } catch { return []; }
 }
 // Отложенный довоз находок бэкенда: базовые подсказки (регионы) рисуются сразу,
@@ -153,15 +183,26 @@ async function searchAddresses(query: string, signal?: AbortSignal): Promise<Add
 // дебаунса реально поехал, — выпадашка на это время показывает «Ищем…»
 let geocodeTimer: ReturnType<typeof setTimeout> | undefined;
 function cancelAddressSuggest() { clearTimeout(geocodeTimer); geocodeAbort?.abort(); geocodeAbort = null; }
-function suggestAddresses(query: string, input: HTMLInputElement, done: (hits: AddressHit[]) => void, waiting?: () => void) {
+function suggestAddresses(query: string, input: HTMLInputElement, done: (hits: AddressHit[], loading?: boolean) => void, waiting?: () => void) {
   cancelAddressSuggest();
   if (state.territory || query.length < 3) return;
   geocodeTimer = setTimeout(async () => {
     const controller = geocodeAbort = new AbortController();
     waiting?.();
-    const hits = await searchAddresses(query, controller.signal);
-    if (controller.signal.aborted || state.territory || document.activeElement !== input || input.value.trim() !== query) return;
-    done(hits);
+    const guard = () => controller.signal.aborted || state.territory || document.activeElement !== input || input.value.trim() !== query;
+    // Два источника параллельно: админ-единицы — наш бэкенд (~0.1–0.3 с), улицы/дома —
+    // HERE (бывает секунды). Едут с разной скоростью, поэтому рисуем накопленное сразу
+    // после первого ответа, а «Ищем…» держим, пока не приедут оба
+    const collected: AddressHit[] = [];
+    let pending = 2;
+    const settle = (hits: AddressHit[]) => {
+      if (guard()) return;
+      collected.push(...hits);
+      pending -= 1;
+      done([...collected], pending > 0);
+    };
+    searchAddresses(query, controller.signal).then(settle);
+    searchPlaces(query, controller.signal).then(settle);
   }, 350);
 }
 // Строка «Ищем…» с крутящимся диском (диск рисует CSS в .region-suggest-loading::before):
@@ -176,7 +217,8 @@ function suggestLoadingRow(): Node {
 // остаются обычным полётом по bbox. Ниже — прочие единицы (районы, поселения),
 // сегрегированные по региону принадлежности: заголовок группы — имя региона из бэкенда,
 // находки без региона — под общим заголовком «Территории». Дубликаты словаря выкидываем:
-// «Новосибирская область» из бэкенда уже показана локальным индексом
+// «Новосибирская область» из бэкенда уже показана локальным индексом. В самом низу —
+// улицы и дома HERE (kind === "address") под общим заголовком «Адреса», выбор — полёт
 function regionSuggestItems(matches: any[], addresses: AddressHit[], onRegion: (region: any) => void, onHit: (hit: AddressHit) => void): Node[] {
   const picked = new Set(matches.map((region) => region.id));
   const children: Node[] = [];
@@ -190,8 +232,10 @@ function regionSuggestItems(matches: any[], addresses: AddressHit[], onRegion: (
   // Секция регионов — первой: локальный индекс словаря рисуется мгновенно, до довоза
   // находок бэкенда; находки бэкенда уровня субъекта дополняют её ниже
   for (const region of matches) pushButton(region.name, () => onRegion(region));
+  const admin = addresses.filter((hit) => hit.kind !== "address");
+  const streets = addresses.filter((hit) => hit.kind === "address");
   const groups = new Map<string, AddressHit[]>();
-  for (const hit of addresses) {
+  for (const hit of admin) {
     if (hit.adminLevel <= 4) {
       const id = regionIdByName(hit.name);
       if (id !== null) {
@@ -212,6 +256,13 @@ function regionSuggestItems(matches: any[], addresses: AddressHit[], onRegion: (
     caption.textContent = region || t("areas");
     children.push(caption);
     for (const hit of hits) pushButton(hit.name, () => onHit(hit));
+  }
+  if (streets.length) {
+    const caption = document.createElement("p");
+    caption.className = "region-suggest-caption";
+    caption.textContent = t("addresses");
+    children.push(caption);
+    for (const hit of streets) pushButton(hit.name, () => onHit(hit));
   }
   return children;
 }
@@ -236,6 +287,11 @@ async function commitRegionSearch() {
   suggest.replaceChildren(suggestLoadingRow());
   const [hit] = await searchAddresses(query);
   if (state.territory) return; // пока ждали, территорию могли закрепить — выпадашку не трогаем
+  if (!hit) {
+    const [place] = await searchPlaces(query); // админ-единиц нет — ищем улицу/дом в HERE
+    if (state.territory) return;
+    if (place) { suggest.hidden = true; input.value = place.name; goToAddress(place); return; }
+  }
   suggest.hidden = true;
   if (hit) { input.value = hit.name; goToAddress(hit); }
   else setStatus(t("noMatches"));
@@ -317,4 +373,4 @@ function makePlace(name: string, geometry: any, region: number | null = null) {
   return { name, rings, boxes, region };
 }
 
-export { regionAtCenter, applyPlace, makePlace, regionIdByName, resolveRegionAt, updateTerritoryCard, applyTerritoryMask, selectRegion, drawRegionSuggest, syncRegionFields, searchAddresses, suggestAddresses, regionSuggestItems, suggestLoadingRow, goToAddress, commitRegionSearch, cancelAddressSuggest };
+export { regionAtCenter, applyPlace, makePlace, regionIdByName, resolveRegionAt, updateTerritoryCard, applyTerritoryMask, selectRegion, drawRegionSuggest, syncRegionFields, searchAddresses, searchPlaces, suggestAddresses, regionSuggestItems, suggestLoadingRow, goToAddress, commitRegionSearch, cancelAddressSuggest };

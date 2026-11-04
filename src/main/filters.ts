@@ -4,7 +4,7 @@ import { $, state, api, apiFetch, actions, regionIndex, regionName, setStatus } 
 import { t } from "./i18n.js";
 import { period } from "./dates.js";
 import { participantConfig, renderAdvancedControls, selectedParticipants, participantEmTypes, participantProdTypeIds } from "./participants.js";
-import { selectRegion, updateTerritoryCard, syncRegionFields, searchAddresses, suggestAddresses, regionSuggestItems, suggestLoadingRow, goToAddress, cancelAddressSuggest } from "./territory.js";
+import { selectRegion, updateTerritoryCard, syncRegionFields, searchAddresses, searchPlaces, suggestAddresses, regionSuggestItems, suggestLoadingRow, goToAddress, cancelAddressSuggest } from "./territory.js";
 
 // Секции проф-фильтра, которые уходят параметрами на сервер в /dtp/points.
 // Серверные секции проф-фильтра уходят параметрами `${name}_IDS` в /dtp/points.
@@ -326,6 +326,11 @@ async function advancedRegionCommit() {
   suggest.replaceChildren(suggestLoadingRow());
   const [hit] = await searchAddresses(query);
   if (state.territory) return; // пока ждали, территорию могли закрепить — выпадашку не трогаем
+  if (!hit) {
+    const [place] = await searchPlaces(query); // админ-единиц нет — ищем улицу/дом в HERE
+    if (state.territory) return;
+    if (place) { suggest.hidden = true; input.value = place.name; goToAddress(place); syncAdvancedRegion(); return; }
+  }
   suggest.hidden = true;
   if (hit) { input.value = hit.name; goToAddress(hit); syncAdvancedRegion(); }
   else setStatus(t("noMatches"));
