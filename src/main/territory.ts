@@ -176,19 +176,18 @@ async function searchPlaces(query: string, signal?: AbortSignal): Promise<Addres
     }).filter(Boolean);
   } catch { return []; }
 }
-// Отложенный довоз находок бэкенда: базовые подсказки (регионы) рисуются сразу,
-// города и районы — вторым кадром. Отмена по перепечатке, снятию фокуса и замку
-// территории проверяется и здесь, и на стороне перерисовки; у обоих полей
-// (стандартное и про-панели) запрос общий. waiting дёргается, когда запрос после
-// дебаунса реально поехал, — выпадашка на это время показывает «Ищем…»
+// Отложенный довоз находок (бэкенд + HERE): рисует их вторым кадром после дебаунса.
+// Отмена по перепечатке, снятию фокуса и замку территории проверяется и здесь,
+// и на стороне перерисовки; у обоих полей (стандартное и про-панели) запрос общий.
+// Саму «Ищем…» на время дебаунса рисует вызывающий — сразу, вместе с локальными
+// регионами, чтобы пустой запрос не мигал «Ничего не найдено»
 let geocodeTimer: ReturnType<typeof setTimeout> | undefined;
 function cancelAddressSuggest() { clearTimeout(geocodeTimer); geocodeAbort?.abort(); geocodeAbort = null; }
-function suggestAddresses(query: string, input: HTMLInputElement, done: (hits: AddressHit[], loading?: boolean) => void, waiting?: () => void) {
+function suggestAddresses(query: string, input: HTMLInputElement, done: (hits: AddressHit[], loading?: boolean) => void) {
   cancelAddressSuggest();
   if (state.territory || query.length < 3) return;
   geocodeTimer = setTimeout(async () => {
     const controller = geocodeAbort = new AbortController();
-    waiting?.();
     const guard = () => controller.signal.aborted || state.territory || document.activeElement !== input || input.value.trim() !== query;
     // Два источника параллельно: админ-единицы — наш бэкенд (~0.1–0.3 с), улицы/дома —
     // HERE (бывает секунды). Едут с разной скоростью, поэтому рисуем накопленное сразу
@@ -336,8 +335,11 @@ function drawRegionSuggest() {
     suggest.replaceChildren(...children);
     if (!children.length) { const empty = document.createElement("p"); empty.className = "region-suggest-empty"; empty.textContent = t("noMatches"); suggest.append(empty); }
   };
-  render([]); // регионы — сразу из локального индекса
-  suggestAddresses(query, input, render, () => render([], true)); // адреса — довозит геокодер вторым кадром, пока едет — «Ищем…»
+  // Регионы — сразу из локального индекса; при запросе от 3 символов (он уйдёт в бэкенд
+  // и HERE) вместе с ними сразу крутится «Ищем…» — иначе до ответа успевает мигнуть
+  // «Ничего не найдено». Короткий запрос дальше не едет — честная пустая нота
+  render([], query.length >= 3);
+  suggestAddresses(query, input, render); // адреса — довозят источники вторым кадром
 }
 
 // Место из карточки: geom кладёт в state.place самый конкретный адрес подписи (округ/

@@ -309,8 +309,9 @@ function drawAdvancedRegionSuggest() {
     suggest.replaceChildren(...children);
     if (!children.length) suggest.append(Object.assign(document.createElement("p"), { className:"region-suggest-empty", textContent:t("noMatches") }));
   };
-  render([]); // регионы — сразу из локального индекса
-  suggestAddresses(query, input, render, () => render([], true)); // города и районы — довозит бэкенд вторым кадром, пока едет — «Ищем…»
+  // Регионы — сразу; от 3 символов крутим «Ищем…» до ответа источников (см. territory.ts)
+  render([], query.length >= 3);
+  suggestAddresses(query, input, render); // города, районы и адреса — довозит вторым кадром
 }
 async function advancedRegionCommit() {
   const input = $("#advanced-region") as HTMLInputElement, suggest = $("#region-suggest-adv");
