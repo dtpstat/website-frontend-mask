@@ -90,10 +90,26 @@ function refreshRender() {
   renderMapData(currentView());
 }
 
-// Период не длиннее года уходит одним запросом; длинный бэкенд не принимает
-// (400 «no more than 366 days») — режем на календарные годы: границы исходного
-// периода сохраняются точно (первый кусок от start, последний до end), годы
-// между — целиком, каждый кусок заведомо ≤ 366 дней
+// Период сначала пробуем одним запросом: бэкенд с поднятыми лимитами
+// (MAXIMUM_DATE_INTERVAL_DAYS / MAXIMUM_ROWS, env, 0 отключает проверку) отвечает
+// одним сканом БД без всякой нарезки. Отказ именно в размере периода — 400
+// «no more than N days» или 413 по строкам — откатывает к нарезке на календарные
+// годы (см. dateSlices), так что фронт не обязан знать лимиты конкретной выкатки:
+// на проде с дефолтными 366 днями период «за всё время» платит один быстрый 400
+// и едет кусками, на выкатке с поднятыми лимитами куски исчезают сами
+function pointsQuery(from: string, till: string, regionKey: string, server: URLSearchParams): URLSearchParams {
+  const query = new URLSearchParams({ DATE_TIME_FROM:`${from}T00:00:00`, DATE_TIME_TO:`${till}T23:59:59`, REGION: regionKey });
+  server.forEach((value, key) => query.append(key, value));
+  return query;
+}
+
+function isPeriodRejection(status: number, body: string): boolean {
+  return status === 413 || (status === 400 && /no more than \d+ days/.test(body));
+}
+
+// Нарезка на календарные годы: границы исходного периода сохраняются точно (первый
+// кусок от start, последний до end), годы между — целиком, каждый кусок заведомо
+// укладывается в самые строгие лимиты периода
 function dateSlices(start: string, end: string): [string, string][] {
   const first = Number(start.slice(0, 4)), last = Number(end.slice(0, 4));
   if (first === last) return [[start, end]];
@@ -101,6 +117,26 @@ function dateSlices(start: string, end: string): [string, string][] {
   for (let year = first; year <= last; year++) slices.push([year === first ? start : `${year}-01-01`, year === last ? end : `${year}-12-31`]);
   return slices;
 }
+
+// Сигнал с таймаутом для одиночной попытки: наружный abort (пользователь ушёл)
+// пробрасывается внутрь, свой таймер гасится по завершении. AbortSignal.any не
+// берём — он моложе остального кода по совместимости
+function withTimeout(signal: AbortSignal, ms: number): { signal: AbortSignal; done: () => void } {
+  const inner = new AbortController();
+  const timer = setTimeout(() => inner.abort(), ms);
+  const onAbort = () => inner.abort();
+  signal.addEventListener("abort", onAbort);
+  return {
+    signal: inner.signal,
+    done: () => { clearTimeout(timer); signal.removeEventListener("abort", onAbort); },
+  };
+}
+
+// Одиночная попытка живёт недолго: ответ, который не уложился в 15 секунд, почти
+// наверняка не влезает и в statement_timeout бэкенда (проверено 07.12.2026:
+// «Москва за всё время» одним запросом = 500 ровно на 60-й секунде) — не ждём его,
+// откатываемся к кускам, каждый из которых заведомо короткий
+const singlePointsTimeout = 15000;
 
 // Параллельность кусков ограничена экспортным лимитом бэкенда
 // (RATE_LIMIT_EXPORT_CONCURRENT_IP, по умолчанию 4): период «за всё время» — это
@@ -110,16 +146,21 @@ function dateSlices(start: string, end: string): [string, string][] {
 // куски стоят в очереди пула; отдельный 429 — пауза по Retry-After и повтор
 const pointsConcurrency = 4;
 
-async function fetchPoints(query: URLSearchParams, signal: AbortSignal, attempts = 4): Promise<any[]> {
+// Запрос точек с повтором на 429: сам лимитер отвечает без CORS-заголовков, и без
+// повтора браузер показал бы «Failed to fetch» вместо честного ожидания
+async function fetchPoints(query: URLSearchParams, signal: AbortSignal, attempts = 4): Promise<Response> {
   for (let attempt = 1; ; attempt++) {
     const response = await apiFetch(`${api}/dtp/points?${query}`, { signal });
-    if (response.status !== 429 || attempt >= attempts || signal.aborted) {
-      if (!response.ok) throw new Error("API unavailable");
-      return pointItems(await response.json());
-    }
+    if (response.status !== 429 || attempt >= attempts || signal.aborted) return response;
     // Retry-After приходит секундами; добавляем сверху, чтобы не попасть в тот же бакет
     await new Promise((resolve) => setTimeout(resolve, (Number(response.headers.get("retry-after")) || 1) * 1000 + 250));
   }
+}
+
+async function fetchPointsItems(query: URLSearchParams, signal: AbortSignal): Promise<any[]> {
+  const response = await fetchPoints(query, signal);
+  if (!response.ok) throw new Error("API unavailable");
+  return pointItems(await response.json());
 }
 
 // map с ограничением параллельности: воркеров не больше limit, каждый берёт следующий
@@ -174,13 +215,30 @@ async function loadMapData() {
       $("#chart-period").textContent = `${t("forPeriod")}: ${start} — ${end}`;
       if (regionId === null) bucket.set(cacheKey, []); // центр вне субъектов РФ — запрос не нужен
       else {
-        // Куски не пересекаются — сливаем без дедупликации; любой кусок сорвался —
-        // весь набор не приехал (catch выше покажет недоступность)
-        const parts = await mapPool(dateSlices(start, end), pointsConcurrency, async ([from, till]) => {
-          const query = new URLSearchParams({ DATE_TIME_FROM:`${from}T00:00:00`, DATE_TIME_TO:`${till}T23:59:59`, REGION: cacheKey });
-          server.forEach((value, key) => query.append(key, value));
-          return fetchPoints(query, controller.signal);
-        });
+        // Один запрос на весь период; режем на куски, если бэкенд сам отказал в
+        // размере периода (400 «no more than N days» / 413) или попытка пережила
+        // наш таймаут. Куски не пересекаются — сливаем без дедупликации; любой
+        // кусок сорвался — весь набор не приехал (catch ниже покажет недоступность)
+        const sliceParts = () => mapPool(dateSlices(start, end), pointsConcurrency, async ([from, till]) =>
+          fetchPointsItems(pointsQuery(from, till, cacheKey, server), controller.signal));
+        const attempt = withTimeout(controller.signal, singlePointsTimeout);
+        let whole: Response | null = null;
+        try {
+          whole = await fetchPoints(pointsQuery(start, end, cacheKey, server), attempt.signal);
+        } catch (error) {
+          if (controller.signal.aborted) throw error; // пользователь ушёл — наверх
+          // свой таймаут — попытка не удалась, едем кусками
+        } finally {
+          attempt.done();
+        }
+        let parts: any[][];
+        if (whole === null) parts = await sliceParts();
+        else {
+          const rejection = whole.ok ? null : await whole.text();
+          if (rejection === null) parts = [pointItems(await whole.json())];
+          else if (isPeriodRejection(whole.status, rejection)) parts = await sliceParts();
+          else throw new Error("API unavailable");
+        }
         if (state.dataLoadId !== loadId) return;
         bucket.set(cacheKey, parts.flat());
       }
