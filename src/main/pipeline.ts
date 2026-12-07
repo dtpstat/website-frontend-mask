@@ -102,6 +102,37 @@ function dateSlices(start: string, end: string): [string, string][] {
   return slices;
 }
 
+// Параллельность кусков ограничена экспортным лимитом бэкенда
+// (RATE_LIMIT_EXPORT_CONCURRENT_IP, по умолчанию 4): период «за всё время» — это
+// до 12 кусков, и без пула лишние получают 429, причём ответ лимитера уходит
+// без CORS-заголовков — браузер показывает «Failed to fetch», и весь набор
+// считался несостоявшимся (декабрь 2026: «за всё время» не работало). Лишние
+// куски стоят в очереди пула; отдельный 429 — пауза по Retry-After и повтор
+const pointsConcurrency = 4;
+
+async function fetchPoints(query: URLSearchParams, signal: AbortSignal, attempts = 4): Promise<any[]> {
+  for (let attempt = 1; ; attempt++) {
+    const response = await apiFetch(`${api}/dtp/points?${query}`, { signal });
+    if (response.status !== 429 || attempt >= attempts || signal.aborted) {
+      if (!response.ok) throw new Error("API unavailable");
+      return pointItems(await response.json());
+    }
+    // Retry-After приходит секундами; добавляем сверху, чтобы не попасть в тот же бакет
+    await new Promise((resolve) => setTimeout(resolve, (Number(response.headers.get("retry-after")) || 1) * 1000 + 250));
+  }
+}
+
+// map с ограничением параллельности: воркеров не больше limit, каждый берёт следующий
+// индекс — результаты ложатся по своим местам, порядок как у Promise.all
+async function mapPool<T, R>(items: T[], limit: number, run: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) { const index = cursor++; results[index] = await run(items[index]); }
+  }));
+  return results;
+}
+
 async function loadMapData() {
   const { start, end } = period();
   if (!start || !end || end < start) return;
@@ -145,14 +176,11 @@ async function loadMapData() {
       else {
         // Куски не пересекаются — сливаем без дедупликации; любой кусок сорвался —
         // весь набор не приехал (catch выше покажет недоступность)
-        const parts = await Promise.all(dateSlices(start, end).map(([from, till]) => {
+        const parts = await mapPool(dateSlices(start, end), pointsConcurrency, async ([from, till]) => {
           const query = new URLSearchParams({ DATE_TIME_FROM:`${from}T00:00:00`, DATE_TIME_TO:`${till}T23:59:59`, REGION: cacheKey });
           server.forEach((value, key) => query.append(key, value));
-          return apiFetch(`${api}/dtp/points?${query}`, { signal: controller.signal }).then(async (response) => {
-            if (!response.ok) throw new Error("API unavailable");
-            return pointItems(await response.json());
-          });
-        }));
+          return fetchPoints(query, controller.signal);
+        });
         if (state.dataLoadId !== loadId) return;
         bucket.set(cacheKey, parts.flat());
       }

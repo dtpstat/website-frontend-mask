@@ -6,8 +6,10 @@
 // так что переключение языка перекрашивает и меню.
 const STYLE_ID = "dtp-mobile-menu-style";
 const PANEL_CLASS = "dtp-mobile-menu";
-// Шкала — как в футере о проекте/команде: серый трек, заливка 78% градиентом
-// severity (красный → зелёный), под ней «Собрано…» и «до конца сбора»
+// Шкала — как в футере о проекте/команде: серый трек, заливка градиентом
+// severity (красный → зелёный), под ней «Собрано…» и «до конца сбора».
+// Ширина — переменная, которую сборка проставляет живыми цифрами с dtp-stat.ru
+// (scripts/build.mjs, --fund-pct темы WP); без сборки — прежние 78% из макета
 const FUND_GRADIENT = "linear-gradient(90deg,#ff001a 0%,#ff7f24 26%,#ffb81f 53%,#17aa14 100%)";
 const CSS = `
 .${PANEL_CLASS}{position:fixed;z-index:900;top:65px;right:0;bottom:0;width:min(320px,86%);display:flex;flex-direction:column;padding:16px 20px 20px;background:rgba(255,255,255,.9);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);box-shadow:-12px 0 32px rgba(24,51,74,.18)}
@@ -18,7 +20,7 @@ body.menu-open .${PANEL_CLASS}-backdrop{opacity:1;pointer-events:auto}
 .${PANEL_CLASS}-links a{padding:12px 0;color:#18334a;text-decoration:none;font-size:16px;line-height:21px}
 .${PANEL_CLASS}-bottom{margin-top:auto;display:flex;flex-direction:column;gap:8px}
 .${PANEL_CLASS}-fund{height:20px;border-radius:10px;background:#d1dee4;overflow:hidden}
-.${PANEL_CLASS}-fund i{display:block;height:100%;width:78%;background:${FUND_GRADIENT}}
+.${PANEL_CLASS}-fund i{display:block;height:100%;width:var(--dtp-fund-pct,78%);background:${FUND_GRADIENT}}
 .${PANEL_CLASS}-fund-row{display:flex;flex-direction:column;gap:2px;font-size:12px}
 .${PANEL_CLASS}-fund-row:empty{display:none}
 .${PANEL_CLASS}-support{display:flex;align-items:center;justify-content:center;min-height:40px;border-radius:10px;background:#18334a;color:#fff;text-decoration:none;font-size:14px;font-weight:500;letter-spacing:.15px}
