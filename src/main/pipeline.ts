@@ -146,11 +146,25 @@ const singlePointsTimeout = 15000;
 // куски стоят в очереди пула; отдельный 429 — пауза по Retry-After и повтор
 const pointsConcurrency = 4;
 
-// Запрос точек с повтором на 429: сам лимитер отвечает без CORS-заголовков, и без
-// повтора браузер показал бы «Failed to fetch» вместо честного ожидания
+// Запрос точек с повтором на 429 и на сетевой сбой. Сетевой сбой — не только
+// обрыв: 429 лимитера уходит без CORS-заголовков (фикс бэкенда ещё не на проде),
+// и браузер не даёт такой ответ увидеть — fetch бросает «Failed to fetch» с
+// тем же жестом, что и настоящий отказ сети. Пул стоит вплотную к лимиту
+// конкурентности сервера, поэтому на стыках кусков такой 429 случается сам по
+// себе: слот освобождается по finish на сервере чуть позже, чем клиент
+// запускает следующий кусок. Пауза и повтор — слоты освобождаются за секунды
 async function fetchPoints(query: URLSearchParams, signal: AbortSignal, attempts = 4): Promise<Response> {
   for (let attempt = 1; ; attempt++) {
-    const response = await apiFetch(`${api}/dtp/points?${query}`, { signal });
+    let response: Response;
+    try {
+      response = await apiFetch(`${api}/dtp/points?${query}`, { signal });
+    } catch (error) {
+      // abort наружного сигнала (новая загрузка, уход со страницы) — наверх сразу,
+      // повторять чужой abort нельзя
+      if (signal.aborted || attempt >= attempts) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000 + Math.round(Math.random() * 500)));
+      continue;
+    }
     if (response.status !== 429 || attempt >= attempts || signal.aborted) return response;
     // Retry-After приходит секундами; добавляем сверху, чтобы не попасть в тот же бакет
     await new Promise((resolve) => setTimeout(resolve, (Number(response.headers.get("retry-after")) || 1) * 1000 + 250));
